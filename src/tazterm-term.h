@@ -23,6 +23,20 @@ G_BEGIN_DECLS
 /* TRUE when TAZTERM_DEBUG=1 (stderr logs, lxtaz pattern). */
 gboolean tazterm_debug(void);
 
+/* Monotonic clock in seconds (pane activity, idle ages). */
+int tazterm_now_secs(void);
+
+/* At most max characters of s, never read past its end; invalid UTF-8
+ * repaired. *cut (may be NULL): TRUE when something was left out.
+ * Caller frees (g_free). */
+char *tazterm_utf8_cut(const char *s, glong max, gboolean *cut);
+
+/* path with $HOME shown as ~. NULL for NULL. Caller frees. */
+char *tazterm_short_path(const char *path);
+
+/* Last component of a shell path ("/bin/bash" -> "bash"). */
+const char *tazterm_shell_base(const char *shell);
+
 /* Create a configured VteTerminal and spawn the shell.
  * Shell precedence: shell_override > TAZTERM_SHELL > cfg->shell.
  * Directory precedence: workdir_override > cfg->workdir > $HOME.

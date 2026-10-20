@@ -33,6 +33,76 @@ tazterm_debug(void)
 	return cached == 1;
 }
 
+int
+tazterm_now_secs(void)
+{
+	return (int) (g_get_monotonic_time() / G_USEC_PER_SEC);
+}
+
+/* g_utf8_substring() walks max characters blindly: on a shorter string
+ * it reads past the NUL (GLib 2.56 then memcpy()s from there). Stop at
+ * the end, and never inside a character of invalid UTF-8. */
+char *
+tazterm_utf8_cut(const char *s, glong max, gboolean *cut)
+{
+	char *valid = NULL, *r;
+	const char *p;
+	glong n;
+
+	if (!s)
+		s = "";
+	if (!g_utf8_validate(s, -1, NULL))
+		s = valid = g_utf8_make_valid(s, -1);
+	for (p = s, n = 0; *p && n < max; p = g_utf8_next_char(p), n++)
+		;
+	if (cut)
+		*cut = *p != '\0';
+	r = g_strndup(s, p - s);
+	g_free(valid);
+	return r;
+}
+
+/* $HOME -> ~ (status bar, send dialog). */
+char *
+tazterm_short_path(const char *path)
+{
+	const char *home = g_get_home_dir();
+	gsize n = home ? strlen(home) : 0;
+
+	if (!path)
+		return NULL;
+	if (n > 1 && !strncmp(path, home, n) &&
+	    (path[n] == '/' || path[n] == '\0'))
+		return g_strconcat("~", path + n, NULL);
+	return g_strdup(path);
+}
+
+/* "/usr/bin/bash" -> "bash". */
+const char *
+tazterm_shell_base(const char *shell)
+{
+	const char *base = shell ? strrchr(shell, '/') : NULL;
+
+	return base ? base + 1 : shell;
+}
+
+/* All of data to fd, EINTR retried. */
+static gboolean
+write_all(int fd, const char *data, gsize len)
+{
+	while (len > 0) {
+		gssize n = write(fd, data, len);
+
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			return FALSE;
+		data += n;
+		len -= (gsize) n;
+	}
+	return TRUE;
+}
+
 /* Write data to path without following a symlink at the final
  * component (O_NOFOLLOW): a pre-planted symlink cannot redirect the
  * write into another file. temp+rename is NOT used here so the target
@@ -42,8 +112,7 @@ tazterm_write_file_nofollow(const char *path, const char *data,
     gssize len, mode_t mode)
 {
 	int fd;
-	const char *p;
-	gsize left;
+	gboolean ok;
 
 	if (!path || !data)
 		return FALSE;
@@ -54,27 +123,8 @@ tazterm_write_file_nofollow(const char *path, const char *data,
 	    mode);
 	if (fd < 0)
 		return FALSE;
-	p = data;
-	left = (gsize) len;
-	while (left > 0) {
-		gssize n = write(fd, p, left);
-
-		if (n < 0) {
-			if (errno == EINTR)
-				continue;
-			close(fd);
-			return FALSE;
-		}
-		if (n == 0) {
-			close(fd);
-			return FALSE;
-		}
-		p += n;
-		left -= (gsize) n;
-	}
-	if (close(fd) < 0)
-		return FALSE;
-	return TRUE;
+	ok = write_all(fd, data, (gsize) len);
+	return close(fd) == 0 && ok;
 }
 
 gboolean
@@ -82,8 +132,7 @@ tazterm_write_private(const char *path, const char *data, gssize len)
 {
 	char *tmpl;
 	int fd;
-	const char *p;
-	gsize left;
+	gboolean ok;
 
 	if (!path || !data)
 		return FALSE;
@@ -98,40 +147,12 @@ tazterm_write_private(const char *path, const char *data, gssize len)
 		return FALSE;
 	}
 	(void) fchmod(fd, 0600);
-	p = data;
-	left = (gsize) len;
-	while (left > 0) {
-		gssize n = write(fd, p, left);
-
-		if (n < 0) {
-			if (errno == EINTR)
-				continue;
-			close(fd);
-			unlink(tmpl);
-			g_free(tmpl);
-			return FALSE;
-		}
-		if (n == 0) {
-			close(fd);
-			unlink(tmpl);
-			g_free(tmpl);
-			return FALSE;
-		}
-		p += n;
-		left -= (gsize) n;
-	}
-	if (close(fd) < 0) {
+	ok = write_all(fd, data, (gsize) len);
+	ok = close(fd) == 0 && ok && rename(tmpl, path) == 0;
+	if (!ok)
 		unlink(tmpl);
-		g_free(tmpl);
-		return FALSE;
-	}
-	if (rename(tmpl, path) != 0) {
-		unlink(tmpl);
-		g_free(tmpl);
-		return FALSE;
-	}
 	g_free(tmpl);
-	return TRUE;
+	return ok;
 }
 
 /* OSC 7 path: unreserved (RFC 3986) plus '/'. Everything else, including
@@ -188,8 +209,13 @@ tazterm_term_osc7_emit(void)
  * terminal sequences. cd() returns the cd status, not the encoder's.
  * The guard is NOT exported: an exported guard leaked into every child
  * and disabled the hook in a tazterm started from a pane (v3 bug).
+ * bash panes export ENV too: their PS1 stays local (prompt marks), so
+ * `su` lands in a busybox ash with its bare default prompt "\w \$ ".
+ * That exact default gets the colors login shells have (SliTaz
+ * /etc/profile). dash ("$ "), an inherited PS1 or bash (which reads
+ * its own rc files, Debian's root) are left alone.
  */
-#define INTEGRATION_VERSION "tazterm shell integration v4"
+#define INTEGRATION_VERSION "tazterm shell integration v5"
 #define INTEGRATION_MARKER "# TAZTERM-CUSTOM-BELOW\n"
 
 static const char integration_sh[] =
@@ -210,6 +236,13 @@ static const char integration_sh[] =
 "        return 0\n"
 "    }\n"
 "    __tazterm_osc7\n"
+"    if [ \"$PS1\" = '\\w \\$ ' ]; then\n"
+"        __tazterm_c=32\n"
+"        [ \"$(id -u)\" = 0 ] && __tazterm_c=31\n"
+"        PS1=\"\\[\\e[1;${__tazterm_c}m\\]\\u@\\h\\[\\e[0m\\]:\"\n"
+"        PS1=\"$PS1\\[\\e[1;34m\\]\\w\\[\\e[0m\\]\\\\$ \"\n"
+"        unset __tazterm_c\n"
+"    fi\n"
 "fi\n"
 INTEGRATION_MARKER;
 
@@ -301,17 +334,10 @@ env_set_bin(char ***envv)
 	}
 }
 
-static const char *
-shell_base(const char *shell)
-{
-	const char *base = strrchr(shell, '/');
-
-	return base ? base + 1 : shell;
-}
-
 /* Hook OSC 7 reporting into shell panes so splits can inherit the
  * active pane's cwd. Respects existing user settings: never overrides
- * an already-set ENV or PROMPT_COMMAND. */
+ * an already-set ENV or PROMPT_COMMAND. bash ignores $ENV, set for the
+ * ash a `su` starts from it. */
 static void
 env_integrate_shell(char ***envv, const char *shell)
 {
@@ -320,8 +346,7 @@ env_integrate_shell(char ***envv, const char *shell)
 
 	env_set_bin(envv);
 
-	base = shell ? strrchr(shell, '/') : NULL;
-	base = base ? base + 1 : shell;
+	base = tazterm_shell_base(shell);
 	if (base && strstr(base, "bash")) {
 		/* bash: the --rcfile (tazterm-blocks.c) reports the cwd and
 		 * marks prompts. Drop the PROMPT_COMMAND that tazterm 0.5
@@ -330,7 +355,6 @@ env_integrate_shell(char ***envv, const char *shell)
 		if (old && !strcmp(old, "[ -x \"$TAZTERM_BIN\" ] && "
 		    "\"$TAZTERM_BIN\" --osc7"))
 			*envv = g_environ_unsetenv(*envv, "PROMPT_COMMAND");
-		return;
 	}
 	/* ash/dash/sh: sourced via $ENV. */
 	old = g_environ_getenv(*envv, "ENV");
@@ -536,7 +560,7 @@ tazterm_term_new_cmd(TaztermConfig *cfg,
 		shell_argv[0] = (char *) shell;
 		shell_argv[1] = NULL;
 		argv = shell_argv;
-		if (strstr(shell_base(shell), "bash")) {
+		if (strstr(tazterm_shell_base(shell), "bash")) {
 			rcfile = tazterm_blocks_rcfile();
 			shell_argv[1] = "--rcfile";
 			shell_argv[2] = rcfile;
@@ -680,7 +704,7 @@ char *
 tazterm_term_get_text_tail(VteTerminal *term, int n)
 {
 	GtkAdjustment *va;
-	glong first, last, start;
+	glong first, last, from, span;
 	char *text;
 
 	/* Rows are absolute: the scrollback starts at the adjustment's
@@ -691,26 +715,35 @@ tazterm_term_get_text_tail(VteTerminal *term, int n)
 	va = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(term));
 	first = (glong) gtk_adjustment_get_lower(va);
 	last = (glong) gtk_adjustment_get_upper(va) - 1;
-	text = vte_terminal_get_text_range(term, first, 0, last,
-	    vte_terminal_get_column_count(term) - 1, NULL, NULL, NULL);
-	if (!text)
-		return NULL;
-	g_strchomp(text);
-	if (n > 0) {
-		/* Keep the last n non-trailing lines. */
-		const char *p = text + strlen(text);
+	/* Read only the rows needed, not the whole scrollback (25 ms for
+	 * 10000 rows): n lines plus a screen of trailing blanks, more when
+	 * long lines wrap or blank lines end the output. */
+	span = n > 0 ? n + vte_terminal_get_row_count(term) : last - first;
+	for (;;) {
+		const char *p;
 		int k = 0;
 
-		while (p > text) {
+		from = MAX(first, last - span);
+		text = vte_terminal_get_text_range(term, from, 0, last,
+		    vte_terminal_get_column_count(term) - 1, NULL, NULL, NULL);
+		if (!text)
+			return NULL;
+		g_strchomp(text);
+		if (n <= 0)
+			return text;
+		/* Keep the last n non-trailing lines. */
+		for (p = text + strlen(text); p > text; )
 			if (*--p == '\n' && ++k == n) {
 				p++;
 				break;
 			}
+		if (k == n || from == first) {
+			memmove(text, p, strlen(p) + 1);
+			return text;
 		}
-		start = p - text;
-		memmove(text, text + start, strlen(text + start) + 1);
+		g_free(text);
+		span *= 4;
 	}
-	return text;
 }
 
 #define TAZTERM_PASTE_MAX (256 * 1024)
@@ -804,8 +837,7 @@ term_at_raw_prompt(VteTerminal *term)
 	fg = tcgetpgrp(vte_pty_get_fd(pty));
 	if (fg >= 0 && fg != (pid_t) GPOINTER_TO_INT(pid))
 		return FALSE;
-	base = strrchr(shell, '/');
-	base = base ? base + 1 : shell;
+	base = tazterm_shell_base(shell);
 	return !(strstr(base, "bash") || !strcmp(base, "zsh") ||
 	    !strcmp(base, "fish"));
 }
@@ -867,12 +899,12 @@ paste_confirm(PasteReq *req)
 		n--; /* trailing newline: no extra line */
 	preview = g_string_new(NULL);
 	for (i = 0; i < n && i < TAZTERM_PREVIEW_LINES; i++) {
-		char *cut = g_utf8_substring(lines[i], 0,
-		    TAZTERM_PREVIEW_CHARS);
+		gboolean more;
+		char *cut = tazterm_utf8_cut(lines[i], TAZTERM_PREVIEW_CHARS,
+		    &more);
 
 		g_string_append_printf(preview, "%s%s\n", cut,
-		    g_utf8_strlen(lines[i], -1) > TAZTERM_PREVIEW_CHARS ?
-		    "…" : "");
+		    more ? "…" : "");
 		g_free(cut);
 	}
 	if (n > TAZTERM_PREVIEW_LINES)

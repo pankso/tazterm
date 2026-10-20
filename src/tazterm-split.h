@@ -82,9 +82,6 @@ void tazterm_split_vertical_cmd(GtkWidget *split, char **command);
  * Safe when term already left the tree. Triggers empty() when empty. */
 void tazterm_split_remove_term(GtkWidget *split, VteTerminal *term);
 
-/* Close the active pane. */
-void tazterm_split_close_current(GtkWidget *split);
-
 /* Move focus to the neighbor pane in the given direction. */
 void tazterm_split_focus_dir(GtkWidget *split, TaztermDirection dir);
 

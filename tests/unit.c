@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/mman.h>
 
 #include "tazterm-ai.h"
 #include "tazterm-config.h"
@@ -180,6 +181,41 @@ main(void)
 	check(tazterm_ai_send_check(s) != NULL, "send too long");
 	s[TAZTERM_SEND_MAX] = '\0';
 	check(!tazterm_ai_send_check(s), "send max length");
+	g_free(s);
+
+	/* Cut by characters, never past the end (g_utf8_substring did). */
+	{
+		gboolean more;
+		long pg = sysconf(_SC_PAGESIZE);
+		char *m = mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE,
+		    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		char *t = m + pg - 3;
+
+		/* "ab" ends the page, the next one is a guard: a read
+		 * past the NUL crashes the test. */
+		mprotect(m + pg, pg, PROT_NONE);
+		strcpy(t, "ab");
+		s = tazterm_utf8_cut(t, 256, &more);
+		check(!strcmp(s, "ab") && !more, "cut short string");
+		g_free(s);
+		munmap(m, 2 * pg);
+		s = tazterm_utf8_cut("été!", 2, &more);
+		check(!strcmp(s, "ét") && more, "cut by characters");
+		g_free(s);
+		s = tazterm_utf8_cut("a\303", 5, NULL);
+		check(g_utf8_validate(s, -1, NULL), "cut invalid utf-8");
+		g_free(s);
+	}
+	s = tazterm_short_path(g_get_home_dir());
+	check(!strcmp(s, "~"), "short path home");
+	g_free(s);
+	s = g_strconcat(g_get_home_dir(), "x/y", NULL);
+	{
+		char *r = tazterm_short_path(s);
+
+		check(!strcmp(r, s), "short path no prefix match");
+		g_free(r);
+	}
 	g_free(s);
 
 	return fails;

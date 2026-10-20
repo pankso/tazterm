@@ -71,6 +71,7 @@ win_free(gpointer data)
 #define TW(x) ((TaztermWin *) (x))
 
 static void status_update(VteTerminal *term);
+static gboolean status_tick(gpointer data);
 static void status_flash(VteTerminal *term, const char *text);
 static gboolean agent_restart(VteTerminal *term);
 static void on_help(GtkMenuItem *item, gpointer data);
@@ -125,7 +126,7 @@ title_update(TaztermWin *tw, VteTerminal *term)
 		/* Pty-controlled string: cap at 256 chars so a runaway
 		 * program cannot balloon the title (char count keeps
 		 * UTF-8 valid, unlike a byte cut). */
-		char *short_title = g_utf8_substring(title, 0, 256);
+		char *short_title = tazterm_utf8_cut(title, 256, NULL);
 
 		full = g_strdup_printf("%s - %s", short_title, tw->title);
 		g_free(short_title);
@@ -439,6 +440,10 @@ on_window_state(GtkWidget *widget, GdkEventWindowState *event,
 		tw->fullscreen =
 		    (event->new_window_state &
 		    GDK_WINDOW_STATE_FULLSCREEN) != 0;
+	if ((event->changed_mask & GDK_WINDOW_STATE_ICONIFIED) &&
+	    !(event->new_window_state & GDK_WINDOW_STATE_ICONIFIED) &&
+	    tw->cfg->status_bar)
+		status_tick(tw);
 	return FALSE;
 }
 
@@ -1282,12 +1287,6 @@ on_pane_focus(VteTerminal *term, gpointer data)
 #define STATUS_BUSY_SECS 2
 #define STATUS_FLASH_SECS 4
 
-static int
-now_secs(void)
-{
-	return (int) (g_get_monotonic_time() / G_USEC_PER_SEC);
-}
-
 static char *
 fmt_age(int secs)
 {
@@ -1296,19 +1295,6 @@ fmt_age(int secs)
 	if (secs < 3600)
 		return g_strdup_printf("%dm", secs / 60);
 	return g_strdup_printf("%dh%02d", secs / 3600, secs % 3600 / 60);
-}
-
-/* $HOME -> ~ (the bar is narrow). */
-static char *
-short_path(const char *path)
-{
-	const char *home = g_get_home_dir();
-	gsize n = home ? strlen(home) : 0;
-
-	if (n > 1 && g_str_has_prefix(path, home) &&
-	    (path[n] == '/' || path[n] == '\0'))
-		return g_strconcat("~", path + n, NULL);
-	return g_strdup(path);
 }
 
 static void
@@ -1322,19 +1308,6 @@ label_set(GtkWidget *label, const char *text, gboolean markup)
 		gtk_label_set_markup(GTK_LABEL(label), text);
 	else
 		gtk_label_set_text(GTK_LABEL(label), text);
-}
-
-/* Agent pane for the status line: opened as one (even after it
- * exited), or an agent in the foreground (claude typed in a shell). */
-static gboolean
-term_is_agent(VteTerminal *term)
-{
-	GtkWidget *top = gtk_widget_get_toplevel(GTK_WIDGET(term));
-	TaztermWin *tw = g_object_get_data(G_OBJECT(top), "tazterm-win");
-
-	if (g_object_get_data(G_OBJECT(term), "tazterm-agent"))
-		return TRUE;
-	return tazterm_ai_pane_is_agent(term, tw ? tw->cfg->ai_agent : NULL);
 }
 
 /* Left: "id · role · process · cwd". Right: what the pane is doing,
@@ -1355,17 +1328,20 @@ status_update(VteTerminal *term)
 	right = g_object_get_data(G_OBJECT(term), "tazterm-status-right");
 	if (!left || !right)
 		return;
-	agent = term_is_agent(term);
 	shell_path = g_object_get_data(G_OBJECT(term), "tazterm-shell");
 	shell = shell_path != NULL;
 	exitst = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(term),
 	    "tazterm-exit"));
 
 	proc = exitst ? NULL : tazterm_term_get_process(term);
-	cwd = tazterm_term_get_cwd(term);
-	spath = cwd ? short_path(cwd) : g_strdup("");
 	top = gtk_widget_get_toplevel(GTK_WIDGET(term));
 	tw = g_object_get_data(G_OBJECT(top), "tazterm-win");
+	/* Opened as an agent pane (even after it exited), or an agent in
+	 * the foreground (claude typed in a shell). proc read once. */
+	agent = g_object_get_data(G_OBJECT(term), "tazterm-agent") ||
+	    tazterm_ai_is_agent_name(proc, tw ? tw->cfg->ai_agent : NULL);
+	cwd = tazterm_term_get_cwd(term);
+	spath = cwd ? tazterm_short_path(cwd) : g_strdup("");
 	zoomed = tw && tazterm_split_is_zoomed(tw->split) &&
 	    term == tazterm_split_active_term(tw->split);
 	ltext = g_strdup_printf("%d · %s · %s%s%s%s",
@@ -1375,14 +1351,13 @@ status_update(VteTerminal *term)
 	    zoomed ? " · ⤢" : "");
 	label_set(left, ltext, FALSE);
 
-	idle = now_secs() - GPOINTER_TO_INT(g_object_get_data(G_OBJECT(term),
-	    "tazterm-last-output"));
+	idle = tazterm_now_secs() - GPOINTER_TO_INT(g_object_get_data(
+	    G_OBJECT(term), "tazterm-last-output"));
 	age = fmt_age(idle);
-	base = shell_path ? strrchr(shell_path, '/') : NULL;
-	base = base ? base + 1 : shell_path;
+	base = tazterm_shell_base(shell_path);
 	flash = g_object_get_data(G_OBJECT(term), "tazterm-flash");
-	if (flash && now_secs() >= GPOINTER_TO_INT(g_object_get_data(
-	    G_OBJECT(term), "tazterm-flash-until"))) {
+	if (flash && tazterm_now_secs() >= GPOINTER_TO_INT(
+	    g_object_get_data(G_OBJECT(term), "tazterm-flash-until"))) {
 		g_object_set_data(G_OBJECT(term), "tazterm-flash", NULL);
 		flash = NULL;
 	}
@@ -1440,7 +1415,7 @@ status_flash(VteTerminal *term, const char *text)
 	g_object_set_data_full(G_OBJECT(term), "tazterm-flash",
 	    g_strdup(text), g_free);
 	g_object_set_data(G_OBJECT(term), "tazterm-flash-until",
-	    GINT_TO_POINTER(now_secs() + STATUS_FLASH_SECS));
+	    GINT_TO_POINTER(tazterm_now_secs() + STATUS_FLASH_SECS));
 	status_update(term);
 }
 
@@ -1448,9 +1423,14 @@ static gboolean
 status_tick(gpointer data)
 {
 	TaztermWin *tw = TW(data);
+	GdkWindow *gw = gtk_widget_get_window(tw->win);
 	GPtrArray *arr;
 	guint i;
 
+	/* Iconified: nobody sees the bars, skip the /proc reads.
+	 * Brought back: refreshed at once (on_window_state). */
+	if (gw && (gdk_window_get_state(gw) & GDK_WINDOW_STATE_ICONIFIED))
+		return G_SOURCE_CONTINUE;
 	arr = tazterm_split_list(tw->split);
 	for (i = 0; i < arr->len; i++)
 		status_update(g_ptr_array_index(arr, i));
@@ -1463,7 +1443,7 @@ on_contents_changed(VteTerminal *term, gpointer data)
 {
 	(void) data;
 	g_object_set_data(G_OBJECT(term), "tazterm-last-output",
-	    GINT_TO_POINTER(now_secs()));
+	    GINT_TO_POINTER(tazterm_now_secs()));
 }
 
 /* BEL from a pane (an agent asking for permission or done, a build

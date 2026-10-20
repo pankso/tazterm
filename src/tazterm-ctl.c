@@ -34,6 +34,7 @@
  *                                        ("" or, wait=1, as wait does)
  * Any request takes json=1: answers (and events) as JSON.
  */
+#define _GNU_SOURCE /* struct ucred */
 #include "tazterm-ctl.h"
 #include "tazterm-ai.h"
 #include "tazterm-blocks.h"
@@ -156,15 +157,31 @@ default_target(int caller)
 	return active;
 }
 
+/* proc: the pane's foreground process, already read by the caller. */
 static const char *
-pane_role(VteTerminal *t)
+pane_role(VteTerminal *t, const char *proc)
 {
 	if (g_object_get_data(G_OBJECT(t), "tazterm-agent") ||
-	    tazterm_ai_pane_is_agent(t, ctl_cfg ? ctl_cfg->ai_agent : NULL))
+	    (!g_object_get_data(G_OBJECT(t), "tazterm-exit") &&
+	    tazterm_ai_is_agent_name(proc, ctl_cfg ? ctl_cfg->ai_agent :
+	    NULL)))
 		return "agent";
 	if (g_object_get_data(G_OBJECT(t), "tazterm-shell"))
 		return "shell";
 	return "cmd";
+}
+
+/* Held pane (-hold) whose program ended: its exit code, else -1. */
+static int
+held_exit(VteTerminal *t)
+{
+	int st = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(t),
+	    "tazterm-exit"));
+
+	if (!st)
+		return -1;
+	return WIFEXITED(st - 1) ? WEXITSTATUS(st - 1) :
+	    128 + WTERMSIG(st - 1);
 }
 
 /* What an orchestrating agent wants to know: is that pane still busy?
@@ -175,11 +192,8 @@ pane_activity(VteTerminal *t)
 {
 	int exitst, last, idle;
 
-	exitst = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(t),
-	    "tazterm-exit"));
-	if (exitst)
-		return g_strdup_printf("exited %d", WIFEXITED(exitst - 1) ?
-		    WEXITSTATUS(exitst - 1) : 128 + WTERMSIG(exitst - 1));
+	if ((exitst = held_exit(t)) >= 0)
+		return g_strdup_printf("exited %d", exitst);
 	if (g_object_get_data(G_OBJECT(t), "tazterm-bell"))
 		return g_strdup("bell");
 	exitst = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(t),
@@ -188,7 +202,7 @@ pane_activity(VteTerminal *t)
 		return g_strdup_printf("done %d", exitst - 1);
 	last = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(t),
 	    "tazterm-last-output"));
-	idle = (int) (g_get_monotonic_time() / G_USEC_PER_SEC) - last;
+	idle = tazterm_now_secs() - last;
 	return idle < 2 ? g_strdup("busy") : g_strdup_printf("idle %ds",
 	    idle);
 }
@@ -203,8 +217,9 @@ ls_json(GString *out, VteTerminal *t, gboolean active, gboolean prev,
 
 	g_string_append_printf(out, "{\"id\":%d,\"role\":\"%s\","
 	    "\"active\":%s,\"previous\":%s,\"self\":%s,\"activity\":",
-	    tazterm_term_get_id(t), pane_role(t), active ? "true" : "false",
-	    prev ? "true" : "false", self ? "true" : "false");
+	    tazterm_term_get_id(t), pane_role(t, proc),
+	    active ? "true" : "false", prev ? "true" : "false",
+	    self ? "true" : "false");
 	tazterm_json_string(out, activity);
 	g_string_append(out, ",\"process\":");
 	tazterm_json_string(out, proc);
@@ -267,8 +282,8 @@ ctl_ls(int caller, int json)
 		flatten(cwd);
 		flatten(title);
 		g_string_append_printf(out, "%d\t%s\t%s\t%s\t%s\t%s\t%s\n",
-		    id, pane_role(t), state->str, activity, proc ? proc : "-",
-		    cwd ? cwd : "-", title ? title : "");
+		    id, pane_role(t, proc), state->str, activity,
+		    proc ? proc : "-", cwd ? cwd : "-", title ? title : "");
 		g_free(activity);
 		g_string_free(state, TRUE);
 		g_free(proc);
@@ -663,25 +678,6 @@ static guint idle_poll;
 
 static void on_waiter_term_gone(gpointer data, GObject *dead);
 
-static int
-now_secs(void)
-{
-	return (int) (g_get_monotonic_time() / G_USEC_PER_SEC);
-}
-
-/* Held pane (-hold) whose program ended: its exit code, else -1. */
-static int
-held_exit(VteTerminal *t)
-{
-	int st = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(t),
-	    "tazterm-exit"));
-
-	if (!st)
-		return -1;
-	return WIFEXITED(st - 1) ? WEXITSTATUS(st - 1) :
-	    128 + WTERMSIG(st - 1);
-}
-
 static void
 waiter_done(Waiter *w, char *reply)
 {
@@ -791,7 +787,7 @@ on_idle_poll(gpointer data)
 		ec = held_exit(w->term);
 		last = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(w->term),
 		    "tazterm-last-output"));
-		quiet = now_secs() - MAX(last, w->since);
+		quiet = tazterm_now_secs() - MAX(last, w->since);
 		if (ec >= 0)
 			waiter_done(w, idle_reply(w, "exited", ec));
 		else if (GPOINTER_TO_INT(g_object_get_data(G_OBJECT(w->term),
@@ -825,7 +821,7 @@ ctl_wait(CtlClient *c, int caller, int pane, int secs, int idle, int json)
 	w->term = t;
 	w->json = json;
 	w->idle = idle;
-	w->since = now_secs();
+	w->since = tazterm_now_secs();
 	w->bells = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(t),
 	    "tazterm-bells"));
 	g_object_weak_ref(G_OBJECT(t), on_waiter_term_gone, w);
@@ -856,7 +852,7 @@ ctl_notify(int caller, char *note)
 	top = gtk_widget_get_toplevel(ctl_split);
 	if (GTK_IS_WINDOW(top) && !gtk_window_is_active(GTK_WINDOW(top)))
 		gtk_window_set_urgency_hint(GTK_WINDOW(top), TRUE);
-	cut = g_utf8_substring(note ? note : "", 0, CTL_MAX_NOTE);
+	cut = tazterm_utf8_cut(note, CTL_MAX_NOTE, NULL);
 	flatten(cut);
 	ctl_emit(caller, "notify", -1, -1, cut);
 	if (tazterm_debug())
@@ -968,18 +964,12 @@ on_send_arm(gpointer data)
 static char *
 pane_label(VteTerminal *t)
 {
-	const char *home = g_get_home_dir();
 	char *proc = tazterm_term_get_process(t);
-	char *cwd = tazterm_term_get_cwd(t);
-	gsize n = strlen(home);
+	char *full = tazterm_term_get_cwd(t);
+	char *cwd = tazterm_short_path(full);
 	char *r;
 
-	if (cwd && n > 1 && !strncmp(cwd, home, n) &&
-	    (!cwd[n] || cwd[n] == '/')) {
-		r = g_strconcat("~", cwd + n, NULL);
-		g_free(cwd);
-		cwd = r;
-	}
+	g_free(full);
 	flatten(proc);
 	flatten(cwd);
 	r = g_strdup_printf(_("pane %d (%s, %s)"), tazterm_term_get_id(t),
@@ -1480,6 +1470,17 @@ find_socket(void)
 	return NULL;
 }
 
+/* The server runs as the same user (SO_PEERCRED). */
+static gboolean
+peer_is_us(int fd)
+{
+	struct ucred cred;
+	socklen_t len = sizeof cred;
+
+	return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) == 0 &&
+	    cred.uid == getuid();
+}
+
 /* One request, then the answer to stdout. stream (events): no read
  * timeout, output flushed as it comes, until the window goes away. */
 static int
@@ -1510,6 +1511,14 @@ exchange(const char *path, const char *req, int wait_secs, int stream)
 			close(fd);
 		return 1;
 	}
+	if (!peer_is_us(fd)) {
+		/* $TAZTERM_SOCKET or a planted socket: never hand a
+		 * command (send) to, or take pane text from, someone
+		 * else's server. */
+		fprintf(stderr, "tazterm ctl: %s: not owned by you\n", path);
+		close(fd);
+		return 1;
+	}
 	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, stream ? &none : &tv,
 	    sizeof tv);
 	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
@@ -1534,7 +1543,8 @@ exchange(const char *path, const char *req, int wait_secs, int stream)
 			continue;
 		if (n <= 0)
 			break;
-		if (stream && !g_str_has_prefix(chunk, "ERR ")) {
+		/* chunk has no NUL: no g_str_has_prefix() (strlen). */
+		if (stream && (n < 4 || memcmp(chunk, "ERR ", 4) != 0)) {
 			fwrite(chunk, 1, n, stdout);
 			fflush(stdout);
 			continue;
@@ -1641,12 +1651,14 @@ tazterm_ctl_client(int argc, char **argv)
 		    (int) pane, (int) lines, last, (int) secs,
 		    idle ? (int) quiet : 0, json);
 	} else if (!strcmp(cmd, "notify")) {
-		char *note = g_strjoinv(" ", argv + 1);
+		char *all = g_strjoinv(" ", argv + 1);
+		char *note = tazterm_utf8_cut(all, CTL_MAX_NOTE, NULL);
 
 		flatten(note);
-		req = g_strdup_printf("notify caller=%d text=%.*s\n",
-		    (int) caller, CTL_MAX_NOTE, note);
+		req = g_strdup_printf("notify caller=%d text=%s\n",
+		    (int) caller, note);
 		g_free(note);
+		g_free(all);
 	} else if (!strcmp(cmd, "send")) {
 		const char *why;
 		char *text;

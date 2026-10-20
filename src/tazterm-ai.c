@@ -200,6 +200,9 @@ tazterm_ai_redact(const char *text, guint *count)
 				continue;
 			}
 		}
+		/* Most text holds no secret: a match test, no copy. */
+		if (!g_regex_match(re[i], cur, 0, NULL))
+			continue;
 		next = g_regex_replace_eval(re[i], cur, -1, 0, 0,
 		    redact_eval, &n, NULL);
 		if (next) {

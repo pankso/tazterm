@@ -154,7 +154,9 @@ shape, status line, alerts, agent, redact, send. Every shortcut can be changed i
 leave the key to the application).
 .TP
 .I ~/.config/tazterm/shell-integration.sh, bash-integration.sh
-Shell hooks, managed by tazterm.
+Shell hooks, managed by tazterm. shell-integration.sh is the $ENV of
+every shell pane, so \fBsu\fR from bash lands in a busybox ash with a
+colored prompt (root in red) instead of the bare default.
 .TP
 .I $XDG_RUNTIME_DIR/tazterm/PID.sock
 Control socket (else ~/.cache/tazterm/), directory 0700.

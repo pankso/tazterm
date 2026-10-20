@@ -125,7 +125,7 @@ send=false
 #zoom_pane=Ctrl+Shift+Z
 ```
 
-Command blocks need bash: busybox ash has no prompt hook. With `shell=auto`, tazterm starts bash with its own `--rcfile`, which sources your `~/.bashrc` first.
+Command blocks need bash: busybox ash has no prompt hook. With `shell=auto`, tazterm starts bash with its own `--rcfile`, which sources your `~/.bashrc` first. Its prompt stays local to that shell (it carries the block marks), so `su` from a bash pane gets a colored prompt from tazterm's `$ENV` file when the new shell is busybox ash (root in red); bash (Debian's root) keeps its own rc files.
 
 ## Build
 

@@ -272,6 +272,16 @@ collect_terms(GtkWidget *w, GPtrArray *out)
 	g_list_free(children);
 }
 
+GPtrArray *
+tazterm_split_list(GtkWidget *split)
+{
+	GPtrArray *arr;
+
+	arr = g_ptr_array_new();
+	collect_terms(split, arr);
+	return arr;
+}
+
 /* First terminal of the subtree (focus after collapse). */
 static VteTerminal *
 first_term(GtkWidget *w)
@@ -279,8 +289,7 @@ first_term(GtkWidget *w)
 	GPtrArray *arr;
 	VteTerminal *term = NULL;
 
-	arr = g_ptr_array_new();
-	collect_terms(w, arr);
+	arr = tazterm_split_list(w);
 	if (arr->len > 0)
 		term = VTE_TERMINAL(g_ptr_array_index(arr, 0));
 	g_ptr_array_free(arr, TRUE);
@@ -327,8 +336,7 @@ zoom_apply(GtkWidget *split, gdouble scale)
 		scale = TAZTERM_ZOOM_MAX;
 	sp->font_scale = scale;
 
-	arr = g_ptr_array_new();
-	collect_terms(split, arr);
+	arr = tazterm_split_list(split);
 	for (i = 0; i < arr->len; i++)
 		vte_terminal_set_font_scale(
 		    VTE_TERMINAL(g_ptr_array_index(arr, i)), scale);
@@ -410,8 +418,7 @@ tazterm_split_find_agent(GtkWidget *split)
 	int best = -1;
 	guint i;
 
-	arr = g_ptr_array_new();
-	collect_terms(split, arr);
+	arr = tazterm_split_list(split);
 	for (i = 0; i < arr->len; i++) {
 		VteTerminal *t = VTE_TERMINAL(g_ptr_array_index(arr, i));
 		int seen = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(t),
@@ -425,16 +432,6 @@ tazterm_split_find_agent(GtkWidget *split)
 	}
 	g_ptr_array_free(arr, TRUE);
 	return found;
-}
-
-GPtrArray *
-tazterm_split_list(GtkWidget *split)
-{
-	GPtrArray *arr;
-
-	arr = g_ptr_array_new();
-	collect_terms(split, arr);
-	return arr;
 }
 
 VteTerminal *
@@ -472,8 +469,7 @@ tazterm_split_count(GtkWidget *split)
 	GPtrArray *arr;
 	int n;
 
-	arr = g_ptr_array_new();
-	collect_terms(split, arr);
+	arr = tazterm_split_list(split);
 	n = (int) arr->len;
 	g_ptr_array_free(arr, TRUE);
 	return n;
@@ -678,12 +674,6 @@ tazterm_split_remove_term(GtkWidget *split, VteTerminal *term)
 }
 
 void
-tazterm_split_close_current(GtkWidget *split)
-{
-	tazterm_split_remove_term(split, SPLIT(split)->active);
-}
-
-void
 tazterm_split_focus_dir(GtkWidget *split, TaztermDirection dir)
 {
 	Split *sp = SPLIT(split);
@@ -699,8 +689,7 @@ tazterm_split_focus_dir(GtkWidget *split, TaztermDirection dir)
 		return;
 	unzoom(sp);
 	toplevel = gtk_widget_get_toplevel(GTK_WIDGET(sp->active));
-	arr = g_ptr_array_new();
-	collect_terms(split, arr);
+	arr = tazterm_split_list(split);
 	if (arr->len < 2) {
 		g_ptr_array_free(arr, TRUE);
 		return;
