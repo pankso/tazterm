@@ -119,7 +119,7 @@ static const struct {
 	    "#4a90d9", "#9b6fbf", "#2aa1b3", "#c8ccd4",
 	    "#5c6370", "#ef5b43", "#8ae234", "#fcd34d",
 	    "#7ab8f5", "#c49be0", "#56d4e6", "#f2f4f8" } },
-	/* SliTaz-Light GTK theme colors (lxtaz-ctrl light mode) */
+	/* SliTaz-Light GTK theme colors (cocon-ctrl light mode) */
 	{ "slitaz-light", { "#2b2f36", "#ffffff", "#d45500",
 	    "#2b2f36", "#c0392b", "#3b7d23", "#9a6700",
 	    "#2a6fbf", "#7d4f9e", "#1a8191", "#c8ccd4",

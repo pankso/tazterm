@@ -20,7 +20,7 @@ G_BEGIN_DECLS
 
 #define TAZTERM_VERSION "1.2"
 
-/* TRUE when TAZTERM_DEBUG=1 (stderr logs, lxtaz pattern). */
+/* TRUE when TAZTERM_DEBUG=1 (stderr logs, cocon pattern). */
 gboolean tazterm_debug(void);
 
 /* Monotonic clock in seconds (pane activity, idle ages). */
